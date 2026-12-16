@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include <sys/resource.h>
 #include <grp.h>
+#include <termios.h>
 
 #include <algorithm>
 #include <fstream>
@@ -47,6 +48,8 @@
 #include <vector>
 
 #include <fuse.h>
+
+#include "encrcdsa.h"
 
 #define FUSE_SUPPORTS_ZERO_COPY FUSE_VERSION >= 29
 
@@ -88,11 +91,13 @@ struct sparsebundle_t {
     uint64_t size;
     uint64_t times_opened;
     map<string, int> open_files;
+    encrcdsa *crypto = nullptr; // set for encrypted bundles
     struct {
         bool allow_other = false;
         bool allow_root = false;
         bool noreadbuf = false;
         bool always_close = false;
+        char *password_file = nullptr;
     } options;
 };
 
@@ -349,9 +354,110 @@ static int sparsebundle_read_pad_with_zeroes(size_t length, void *read_data)
     return length;
 }
 
+/*
+    Encrypted bundles: each band is encrypted in chunks of chunk_size()
+    bytes, with chunk indices counted from the start of the band. Reads
+    are widened to whole chunks, decrypted, and the requested range is
+    copied out. Chunks that are not present in the band (missing band
+    file, or past the end of a short band) were never written and read
+    as zeroes, like in an unencrypted bundle.
+*/
+static int sparsebundle_read_encrypted(char *buffer, size_t length, off_t offset)
+{
+    sparsebundle_t *sparsebundle = sparsebundle_current();
+    encrcdsa *crypto = sparsebundle->crypto;
+    const uint64_t chunk_size = crypto->chunk_size();
+
+    vector<unsigned char> ciphertext;
+    vector<unsigned char> plaintext(chunk_size);
+
+    size_t bytes_read = 0;
+    while (bytes_read < length) {
+        uint64_t position = uint64_t(offset) + bytes_read;
+        uint64_t band_number = position / sparsebundle->band_size;
+        uint64_t band_offset = position % sparsebundle->band_size;
+        size_t to_copy = min(length - bytes_read, size_t(sparsebundle->band_size - band_offset));
+
+        // Whole chunks covering [band_offset, band_offset + to_copy). The band
+        // size is a multiple of the chunk size, so this stays inside the band.
+        uint64_t segment_start = band_offset - band_offset % chunk_size;
+        uint64_t segment_end = (band_offset + to_copy + chunk_size - 1) / chunk_size * chunk_size;
+        ciphertext.resize(segment_end - segment_start);
+
+        char *band_path;
+        if (asprintf(&band_path, "%s/bands/%jx", sparsebundle->path, uintmax_t(band_number)) == -1) {
+            syslog(LOG_ERR, "failed to resolve band name");
+            return -errno;
+        }
+
+        syslog(LOG_DEBUG, "decrypting %zu bytes from band %jx at offset %ju (chunks %ju-%ju)",
+            to_copy, uintmax_t(band_number), uintmax_t(band_offset),
+            uintmax_t(segment_start / chunk_size), uintmax_t(segment_end / chunk_size - 1));
+
+        size_t available = 0;
+        int band_file_fd = sparsebundle_open_file(band_path);
+        free(band_path);
+        if (band_file_fd == -1) {
+            if (errno != ENOENT)
+                return -errno;
+        } else {
+            while (available < ciphertext.size()) {
+                ssize_t read = pread(band_file_fd, &ciphertext[available],
+                    ciphertext.size() - available, segment_start + available);
+                if (read == -1) {
+                    if (errno == EINTR)
+                        continue;
+                    syslog(LOG_ERR, "failed to read band: %s", strerror(errno));
+                    return -errno;
+                }
+                if (read == 0)
+                    break;
+                available += read;
+            }
+        }
+
+        for (uint64_t chunk = segment_start; chunk < segment_end; chunk += chunk_size) {
+            uint64_t copy_from = max(chunk, band_offset);
+            uint64_t copy_to = min(chunk + chunk_size, band_offset + to_copy);
+            char *destination = buffer + bytes_read + (copy_from - band_offset);
+
+            if (chunk - segment_start + chunk_size <= available) {
+                if (!crypto->decrypt_chunk(uint32_t(chunk / chunk_size),
+                        &ciphertext[chunk - segment_start], plaintext.data())) {
+                    syslog(LOG_ERR, "failed to decrypt chunk %ju of band %jx",
+                        uintmax_t(chunk / chunk_size), uintmax_t(band_number));
+                    return -EIO;
+                }
+                memcpy(destination, &plaintext[copy_from - chunk], copy_to - copy_from);
+            } else {
+                memset(destination, 0, copy_to - copy_from);
+            }
+        }
+
+        bytes_read += to_copy;
+    }
+
+    encrcdsa::cleanse(plaintext.data(), plaintext.size());
+    return bytes_read;
+}
+
 static int sparsebundle_read(const char *path, char *buffer, size_t length, off_t offset,
            struct fuse_file_info *)
 {
+    sparsebundle_t *sparsebundle = sparsebundle_current();
+    if (sparsebundle->crypto) {
+        assert(length <= numeric_limits<int>::max());
+        if (strcmp(path, image_path) != 0)
+            return -ENOENT;
+        assert(offset >= 0);
+        if (uint64_t(offset) >= sparsebundle->size)
+            return 0;
+        if (uint64_t(offset) + length > sparsebundle->size)
+            length = sparsebundle->size - offset;
+        syslog(LOG_DEBUG, "asked to read %zu bytes at offset %ju (encrypted)", length, uintmax_t(offset));
+        return sparsebundle_read_encrypted(buffer, length, offset);
+    }
+
     sparsebundle_read_operations read_ops = {
         &sparsebundle_read_process_band,
         sparsebundle_read_pad_with_zeroes,
@@ -478,13 +584,17 @@ __attribute__((noreturn, format(printf, 1, 2))) static void sparsebundle_fatal_e
 static int sparsebundle_show_usage(char *program_name)
 {
     fprintf(stderr, "usage: %s [-o options] [-s] [-f] [-D] <sparsebundle> <mountpoint>\n", program_name);
+    fprintf(stderr, "\nencrypted sparse bundles: the password is read from -o password_file=FILE,\n"
+                    "else from $SPARSEBUNDLEFS_PASSWORD, else prompted for on the terminal\n");
     return 1;
 }
+
+static const char password_file_option[] = "password_file=";
 
 enum {
     SPARSEBUNDLE_OPT_HANDLED = 0, SPARSEBUNDLE_OPT_IGNORED = 1,
     SPARSEBUNDLE_OPT_DEBUG, SPARSEBUNDLE_OPT_ALLOW_OTHER, SPARSEBUNDLE_OPT_ALLOW_ROOT,
-    SPARSEBUNDLE_OPT_NOREADBUF, SPARSEBUNDLE_OPT_ALWAYS_CLOSE
+    SPARSEBUNDLE_OPT_NOREADBUF, SPARSEBUNDLE_OPT_ALWAYS_CLOSE, SPARSEBUNDLE_OPT_PASSWORD_FILE
 };
 
 struct fuse_opt sparsebundle_options[] = {
@@ -493,6 +603,7 @@ struct fuse_opt sparsebundle_options[] = {
     FUSE_OPT_KEY("allow_root", SPARSEBUNDLE_OPT_ALLOW_ROOT),
     FUSE_OPT_KEY("noreadbuf", SPARSEBUNDLE_OPT_NOREADBUF),
     FUSE_OPT_KEY("always_close", SPARSEBUNDLE_OPT_ALWAYS_CLOSE),
+    FUSE_OPT_KEY("password_file=", SPARSEBUNDLE_OPT_PASSWORD_FILE),
     FUSE_OPT_END
 };
 
@@ -521,6 +632,11 @@ static int sparsebundle_opt_proc(void *data, const char *arg, int key, struct fu
         sparsebundle->options.always_close = true;
         return SPARSEBUNDLE_OPT_HANDLED;
 
+    case SPARSEBUNDLE_OPT_PASSWORD_FILE:
+        free(sparsebundle->options.password_file);
+        sparsebundle->options.password_file = strdup(arg + strlen(password_file_option));
+        return SPARSEBUNDLE_OPT_HANDLED;
+
     case FUSE_OPT_KEY_NONOPT:
         if (!sparsebundle->path) {
             sparsebundle->path = realpath(arg, 0);
@@ -539,6 +655,98 @@ static int sparsebundle_opt_proc(void *data, const char *arg, int key, struct fu
     }
 
     return SPARSEBUNDLE_OPT_IGNORED;
+}
+
+// Read a password from the terminal without echoing it
+static bool sparsebundle_prompt_password(const char *bundle_path, string &password)
+{
+    int tty = open("/dev/tty", O_RDWR | O_NOCTTY);
+    if (tty == -1)
+        return false;
+
+    string prompt = string("Password for ") + bundle_path + ": ";
+    if (write(tty, prompt.data(), prompt.size()) < 0) {
+        close(tty);
+        return false;
+    }
+
+    struct termios saved, silent;
+    bool have_termios = tcgetattr(tty, &saved) == 0;
+    if (have_termios) {
+        silent = saved;
+        silent.c_lflag &= ~(ECHO | ECHONL);
+        silent.c_lflag |= ICANON;
+        tcsetattr(tty, TCSANOW, &silent); // keep any type-ahead
+    }
+
+    char c;
+    ssize_t n;
+    while ((n = read(tty, &c, 1)) == 1 && c != '\n' && c != '\r')
+        password.push_back(c);
+    encrcdsa::cleanse(&c, sizeof(c));
+
+    if (have_termios)
+        tcsetattr(tty, TCSANOW, &saved);
+    if (write(tty, "\n", 1) < 0) { /* best effort */ }
+    close(tty);
+    return n >= 0;
+}
+
+// Obtain the password for an encrypted bundle: password file, environment, or terminal
+static string sparsebundle_get_password(sparsebundle_t *sparsebundle)
+{
+    string password;
+
+    if (const char *file = sparsebundle->options.password_file) {
+        ifstream password_file(file);
+        if (!password_file.is_open())
+            sparsebundle_fatal_error("failed to open password file %s", file);
+        getline(password_file, password);
+        if (!password.empty() && password.back() == '\r')
+            password.pop_back();
+        return password;
+    }
+
+    if (const char *env = getenv("SPARSEBUNDLEFS_PASSWORD")) {
+        password = env;
+        return password;
+    }
+
+    if (!sparsebundle_prompt_password(sparsebundle->path, password)) {
+        errno = 0;
+        sparsebundle_fatal_error("%s is encrypted; pass -o password_file=FILE, set "
+            "SPARSEBUNDLEFS_PASSWORD, or run from a terminal", sparsebundle->path);
+    }
+    return password;
+}
+
+static void sparsebundle_unlock(sparsebundle_t *sparsebundle, const char *token_path)
+{
+    sparsebundle->crypto = new encrcdsa;
+
+    string error;
+    if (!sparsebundle->crypto->load(token_path, error)) {
+        errno = 0;
+        sparsebundle_fatal_error("%s: %s", token_path, error.c_str());
+    }
+
+    if (sparsebundle->band_size % sparsebundle->crypto->chunk_size()) {
+        errno = 0;
+        sparsebundle_fatal_error("band size %ju is not a multiple of the encryption block size %u",
+            uintmax_t(sparsebundle->band_size), sparsebundle->crypto->chunk_size());
+    }
+
+    string password = sparsebundle_get_password(sparsebundle);
+    bool unlocked = sparsebundle->crypto->unlock(password.data(), password.size(), error);
+    encrcdsa::cleanse(&password[0], password.size());
+
+    if (!unlocked) {
+        errno = 0;
+        sparsebundle_fatal_error("failed to unlock %s: %s", sparsebundle->path, error.c_str());
+    }
+
+    syslog(LOG_DEBUG, "unlocked encrypted bundle, %u-byte encryption blocks",
+        sparsebundle->crypto->chunk_size());
 }
 
 static uint64_t read_size(const string &str)
@@ -612,6 +820,15 @@ int main(int argc, char **argv)
     if (!sparsebundle.band_size || !sparsebundle.size)
         sparsebundle_fatal_error("invalid (zero) band size or total size");
 
+    char *token_path;
+    if (asprintf(&token_path, "%s/token", sparsebundle.path) == -1)
+        sparsebundle_fatal_error("could not resolve token path");
+    if (encrcdsa::is_encrypted(token_path)) {
+        // Prompts (if needed) before fuse_main daemonizes
+        sparsebundle_unlock(&sparsebundle, token_path);
+    }
+    free(token_path);
+
     syslog(LOG_DEBUG, "mounting as uid=%d, with allow_other=%d and allow_root=%d",
         getuid(), sparsebundle.options.allow_other, sparsebundle.options.allow_root);
 
@@ -625,6 +842,8 @@ int main(int argc, char **argv)
     syslog(LOG_DEBUG, "fuse supports zero-copy");
     if (sparsebundle.options.noreadbuf)
         syslog(LOG_DEBUG, "disabling zero-copy");
+    else if (sparsebundle.crypto)
+        syslog(LOG_DEBUG, "disabling zero-copy for encrypted bundle");
     else
         sparsebundle_filesystem_operations.read_buf = sparsebundle_read_buf;
 #endif

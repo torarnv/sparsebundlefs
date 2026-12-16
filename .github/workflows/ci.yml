@@ -18,7 +18,7 @@ jobs:
         submodules: recursive
 
     - name: Install dependencies
-      run: brew install macfuse
+      run: brew install macfuse openssl@3
 
     - name: Build
       run: make
@@ -49,7 +49,7 @@ jobs:
       run: |
         sudo dpkg --add-architecture $ARCH
         sudo apt-get update
-        sudo apt-get install -y g++-multilib pkg-config:$ARCH libfuse-dev:$ARCH fuse:$ARCH
+        sudo apt-get install -y g++-multilib pkg-config:$ARCH libfuse-dev:$ARCH libssl-dev:$ARCH fuse:$ARCH
 
     - name: Build
       run: make

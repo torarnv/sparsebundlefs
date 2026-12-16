@@ -32,8 +32,8 @@ Or download the latest tar-ball:
 
 Install dependencies:
 
-  - [macFUSE][macfuse] on *macOS*, e.g. via `brew install pkgconf macfuse`
-  - `sudo apt-get install pkg-config libfuse-dev fuse` on Debian-based *GNU/Linux* distros
+  - [macFUSE][macfuse] and OpenSSL on *macOS*, e.g. via `brew install pkgconf macfuse openssl@3`
+  - `sudo apt-get install pkg-config libfuse-dev libssl-dev fuse` on Debian-based *GNU/Linux* distros
   - Or install the latest FUSE manually from [source][fuse]
 
 Compile:
@@ -144,6 +144,24 @@ Unfortunately this feature is not yet part of `mount.hfsplus`, so when navigatin
 Luckily there's another FUSE filesystem available, [tmfs][tmfs], which will allow you to re-mount an existing HFS+ volume and then navigate it as if the directory hard-links were regular directories. The syntax is similar to sparsebundlefs:
 
     tmfs /mnt/tm-hfs-image /mnt/tm-root
+
+### Encrypted sparse bundles
+
+Sparse bundles created with encryption (for example by Disk Utility, `hdiutil create -encryption`, or an encrypted Time Machine backup to a network volume on older macOS) are decrypted transparently. Both AES-128 and AES-256 images are supported, with key slots wrapped by either 3DES (older macOS) or AES (current macOS).
+
+The password is taken from, in order:
+
+  1. the file given with `-o password_file=FILE` (first line; a trailing newline is ignored)
+  2. the `SPARSEBUNDLEFS_PASSWORD` environment variable
+  3. a prompt on the controlling terminal, without echo
+
+For example:
+
+    sparsebundlefs -o password_file=~/.bundle-password ~/Secret.sparsebundle /tmp/my-disk-image
+
+An incorrect password is detected before mounting. The exposed `sparsebundle.dmg` contains the decrypted image, which can then be mounted as described above. Zero-copy reads are not used for encrypted bundles, since the data has to be decrypted.
+
+Encryption is detected from the bundle's `token` file, which holds the `encrcdsa` header with the wrapped keys. Each band is encrypted with AES-CBC in 512-byte blocks, where each block's IV is derived from an HMAC-SHA1 of the block's index *within its band*.
 
 ### Troubleshooting
 
