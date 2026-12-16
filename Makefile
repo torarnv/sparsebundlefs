@@ -122,6 +122,7 @@ ifeq ($(strip $(ACTUAL_GOALS)),)
 endif
 
 vpath %.cpp $(SRC_DIR)/src
+vpath %.h $(SRC_DIR)/src
 
 PKG_CONFIG = pkg-config
 $(call ensure_binary,$(PKG_CONFIG))
@@ -135,8 +136,9 @@ endif
 DEFINES = -DFUSE_USE_VERSION=26
 
 ifeq ($(OS),Darwin)
-    # Pick up macFUSE, even with pkg-config from MacPorts
-    PKG_CONFIG := PKG_CONFIG_PATH=/usr/local/lib/pkgconfig $(PKG_CONFIG)
+    # Pick up macFUSE, even with pkg-config from MacPorts, and Homebrew's OpenSSL
+    OPENSSL_PKGCONFIG := $(shell brew --prefix openssl@3 2>/dev/null)/lib/pkgconfig
+    PKG_CONFIG := PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:$(OPENSSL_PKGCONFIG) $(PKG_CONFIG)
 else ifeq ($(OS),Linux)
     LDFLAGS += -Wl,-rpath=$(shell $(PKG_CONFIG) fuse --variable=libdir)
 endif
@@ -144,11 +146,22 @@ endif
 FUSE_CFLAGS := $(shell $(PKG_CONFIG) fuse --cflags)
 FUSE_LDFLAGS := $(shell $(PKG_CONFIG) fuse --libs)
 
-%.o: %.cpp
-	$(CXX) -c $< -o $@ $(CFLAGS) $(ARCH_FLAGS) $(FUSE_CFLAGS) $(DEFINES)
+# OpenSSL's libcrypto, for encrypted sparse bundles
+ifeq ($(shell $(PKG_CONFIG) --exists libcrypto && echo yes),)
+    $(error Could not find OpenSSL libcrypto via pkg-config (install libssl-dev or openssl@3))
+endif
+CRYPTO_CFLAGS := $(shell $(PKG_CONFIG) libcrypto --cflags)
+CRYPTO_LDFLAGS := $(shell $(PKG_CONFIG) libcrypto --libs)
 
-$(TARGET): sparsebundlefs.o
-	$(CXX) $< -o $@ $(LDFLAGS) $(ARCH_FLAGS) $(FUSE_LDFLAGS)
+OBJECTS = sparsebundlefs.o encrcdsa.o
+
+%.o: %.cpp
+	$(CXX) -c $< -o $@ $(CFLAGS) $(ARCH_FLAGS) $(FUSE_CFLAGS) $(CRYPTO_CFLAGS) $(DEFINES)
+
+sparsebundlefs.o: encrcdsa.h
+
+$(TARGET): $(OBJECTS)
+	$(CXX) $^ -o $@ $(LDFLAGS) $(ARCH_FLAGS) $(FUSE_LDFLAGS) $(CRYPTO_LDFLAGS)
 
 HFSFUSE_DIR := $(SRC_DIR)/src/3rdparty/hfsfuse
 HFSFUSE_DEPS := $(shell find $(HFSFUSE_DIR))
@@ -171,6 +184,10 @@ $(TESTDATA_DIR):
 TEST_BUNDLE := $(TESTDATA_DIR)/basic.sparsebundle
 export TEST_BUNDLE
 
+TEST_ENCRYPTED_BUNDLE := $(TESTDATA_DIR)/encrypted.sparsebundle
+TEST_PASSWORD_FILE := $(TESTDATA_DIR)/encrypted.password
+export TEST_ENCRYPTED_BUNDLE TEST_PASSWORD_FILE
+
 $(TEST_BUNDLE): $(TESTDATA_DIR) $(HFSFUSE_DEPS)
 	$(call ensure_binary,hdiutil)
 	@test ! -e $@ || rm -Rf $@
@@ -178,9 +195,20 @@ $(TEST_BUNDLE): $(TESTDATA_DIR) $(HFSFUSE_DEPS)
 		&& hdiutil create -size 1TB -format SPARSEBUNDLE -layout NONE \
 			-fs HFS+ -srcfolder $(HFSFUSE_DIR) $@
 
+$(TEST_PASSWORD_FILE): | $(TESTDATA_DIR)
+	@printf 'sparsebundlefs test password\n' > $@
+
+$(TEST_ENCRYPTED_BUNDLE): $(TESTDATA_DIR) $(TEST_PASSWORD_FILE) $(HFSFUSE_DEPS)
+	$(call ensure_binary,hdiutil)
+	@test ! -e $@ || rm -Rf $@
+	@printf "Creating encrypted testdata..." \
+		&& head -n 1 $(TEST_PASSWORD_FILE) | tr -d '\n' \
+		| hdiutil create -size 1TB -format SPARSEBUNDLE -layout NONE \
+			-fs HFS+ -encryption AES-128 -stdinpass -srcfolder $(HFSFUSE_DIR) $@
+
 test_%: check ; @:
 check_%: check ; @:
-check: $(TARGET) $(TEST_BUNDLE) hfsfuse
+check: $(TARGET) $(TEST_BUNDLE) $(TEST_ENCRYPTED_BUNDLE) hfsfuse
 	@echo "============== $(PLATFORMS) =============="
 	@PATH="$(CURDIR):$(PATH)" $(SRC_DIR)/tests/testrunner.sh $(TESTS_DIR)/*.tst \
 		$(subst check_,test_,$(filter check_%,$(ACTUAL_GOALS))) $(filter test_%,$(ACTUAL_GOALS))
